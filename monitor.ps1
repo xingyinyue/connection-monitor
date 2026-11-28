@@ -66,6 +66,28 @@ $sampleTcp = {
 $sample = {
     param([string]$tcpScript, [datetime]$startedAt, [long]$lastRecordId)
     $ErrorActionPreference = 'Stop'
+    function Get-InitiationDirection($fields) {
+        # Group traffic does not represent a point-to-point connection attempt.
+        $destination = $null
+        if ([Net.IPAddress]::TryParse([string]$fields['DestAddress'], [ref]$destination)) {
+            if ($destination.IsIPv4MappedToIPv6) { $destination = $destination.MapToIPv4() }
+            $bytes = $destination.GetAddressBytes()
+            $isIPv4Multicast = $bytes.Length -eq 4 -and $bytes[0] -ge 224 -and $bytes[0] -le 239
+            if ($destination.IsIPv6Multicast -or $isIPv4Multicast) { return '不適用（多播）' }
+        }
+
+        # Only derive TCP initiation from matching ALE authorization evidence.
+        if ($fields['Protocol'] -eq '6') {
+            if ($fields['LayerName'] -eq '%%14610' -and $fields['Direction'] -eq '%%14592') {
+                return 'Inbound'
+            }
+            if ($fields['LayerName'] -eq '%%14611' -and $fields['Direction'] -eq '%%14593') {
+                return 'Outbound'
+            }
+        }
+        return '無法判定'
+    }
+
     $result = @{
         Tcp = @()
         TcpError = ''
@@ -91,11 +113,7 @@ $sample = {
                     foreach ($field in $xml.Event.EventData.Data) {
                         $data[$field.GetAttribute('Name')] = $field.InnerText
                     }
-                    $direction = switch ($data['Direction']) {
-                        '%%14592' { 'Inbound' }
-                        '%%14593' { 'Outbound' }
-                        default { [string]$_ }
-                    }
+                    $direction = Get-InitiationDirection $data
                     $protocol = switch ($data['Protocol']) {
                         '6' { 'TCP' }
                         '17' { 'UDP' }
@@ -138,7 +156,7 @@ $sample = {
 }
 
 $form = New-Object Windows.Forms.Form
-$form.Text = '本機連線監控 V2'
+$form.Text = '本機連線監控 V3'
 $form.Size = [Drawing.Size]::new(1180, 670)
 $form.MinimumSize = [Drawing.Size]::new(800, 430)
 $form.StartPosition = 'CenterScreen'
@@ -176,7 +194,7 @@ $grid.SelectionMode = 'FullRowSelect'
 $grid.AlternatingRowsDefaultCellStyle.BackColor = [Drawing.Color]::AliceBlue
 $columns = [ordered]@{
     '最後看到' = 140
-    '方向' = 120
+    '方向（快照推定）' = 155
     '來源／遠端 IP' = 175
     '遠端 Port' = 85
     '本機 IP' = 145
@@ -203,7 +221,7 @@ $eventColumns = [ordered]@{
     EventTime = 183
     EventID = 72
     Action = 64
-    Direction = 88
+    Direction = 135
     SourceIP = 140
     SourcePort = 86
     DestinationIP = 140
@@ -218,6 +236,8 @@ foreach ($column in $eventColumns.GetEnumerator()) {
     $eventGrid.Columns[$index].Width = $column.Value
     $eventGrid.Columns[$index].SortMode = 'NotSortable'
 }
+$eventGrid.Columns['Direction'].ToolTipText = '連線發起方向。Inbound＝遠端發起，Outbound＝本機發起。多播顯示不適用，事件資訊不足時顯示無法判定。'
+
 $tabs = New-Object Windows.Forms.TabControl
 $tabs.Dock = 'Fill'
 $eventTab = [Windows.Forms.TabPage]::new('安全性事件 5156／5157')
