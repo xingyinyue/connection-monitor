@@ -64,7 +64,7 @@ $sampleTcp = {
 }
 
 $sample = {
-    param([string]$tcpScript, [datetime]$startedAt, [long]$lastRecordId)
+    param([string]$tcpScript, [datetime]$startedAt, [long]$lastRecordId, [datetime]$endsAt, [bool]$finalRead)
     $ErrorActionPreference = 'Stop'
     function Get-InitiationDirection($fields) {
         # Group traffic does not represent a point-to-point connection attempt.
@@ -94,11 +94,18 @@ $sample = {
         Events = [Collections.Generic.List[object]]::new()
         EventError = ''
         LastRecordId = $lastRecordId
+        MoreEvents = $false
     }
 
     $utc = $startedAt.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffffffZ',
         [Globalization.CultureInfo]::InvariantCulture)
-    $xpath = "*[System[(EventID=5156 or EventID=5157) and (EventRecordID > $lastRecordId) and TimeCreated[@SystemTime >= '$utc']]]"
+    $timeFilter = "@SystemTime >= '$utc'"
+    if ($endsAt -ne [datetime]::MaxValue) {
+        $endUtc = $endsAt.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffffffZ',
+            [Globalization.CultureInfo]::InvariantCulture)
+        $timeFilter += " and @SystemTime < '$endUtc'"
+    }
+    $xpath = "*[System[(EventID=5156 or EventID=5157) and (EventRecordID > $lastRecordId) and TimeCreated[$timeFilter]]]"
     try {
         $query = [Diagnostics.Eventing.Reader.EventLogQuery]::new(
             'Security', [Diagnostics.Eventing.Reader.PathType]::LogName, $xpath)
@@ -130,12 +137,13 @@ $sample = {
                         $processId = [Convert]::ToUInt64($processId.Substring(2), 16).ToString()
                     }
                     $result.Events.Add([object[]]@(
-                        $event.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss.fff'), $event.Id,
+                        $event.TimeCreated, $event.Id,
                         $action, $direction, $data['SourceAddress'], $data['SourcePort'],
                         $data['DestAddress'], $data['DestPort'], $protocol,
                         $processName, $processId, $application
                     ))
                     $result.LastRecordId = $event.RecordId
+                    $result.MoreEvents = $index -eq 499
                 } finally {
                     $event.Dispose()
                 }
@@ -148,7 +156,11 @@ $sample = {
     }
 
     try {
-        $result.Tcp = @(& ([scriptblock]::Create($tcpScript)))
+        if (-not $finalRead -and [datetime]::Now -lt $endsAt) {
+            $result.Tcp = @(& ([scriptblock]::Create($tcpScript)) | Where-Object {
+                $_.SeenAt -ge $startedAt -and $_.SeenAt -lt $endsAt
+            })
+        }
     } catch {
         $result.TcpError = $_.Exception.Message
     }
@@ -156,9 +168,9 @@ $sample = {
 }
 
 $form = New-Object Windows.Forms.Form
-$form.Text = '本機連線監控 V3'
+$form.Text = '本機連線監控 V4'
 $form.Size = [Drawing.Size]::new(1180, 670)
-$form.MinimumSize = [Drawing.Size]::new(800, 430)
+$form.MinimumSize = [Drawing.Size]::new(940, 430)
 $form.StartPosition = 'CenterScreen'
 $form.Font = [Drawing.Font]::new('Microsoft JhengHei UI', 10)
 $form.AutoScaleMode = 'Dpi'
@@ -168,19 +180,41 @@ $toolbar.Dock = 'Top'
 $toolbar.Height = 55
 $toolbar.Padding = [Windows.Forms.Padding]::new(8)
 $start = New-Object Windows.Forms.Button
-$start.Text = '開始'
+$start.Text = '即時開始'
 $start.Size = [Drawing.Size]::new(88, 33)
 $stop = New-Object Windows.Forms.Button
 $stop.Text = '中斷'
 $stop.Size = $start.Size
 $stop.Enabled = $false
-$toolbar.Controls.AddRange(@($start, $stop))
+$schedule = New-Object Windows.Forms.Button
+$schedule.Text = '啟用排程'
+$schedule.Size = [Drawing.Size]::new(95, 33)
+
+$fromLabel = New-Object Windows.Forms.Label
+$fromLabel.Text = '開始'
+$fromLabel.AutoSize = $true
+$fromLabel.Margin = [Windows.Forms.Padding]::new(12, 9, 2, 0)
+$from = New-Object Windows.Forms.DateTimePicker
+$from.Format = 'Custom'
+$from.CustomFormat = 'yyyy/MM/dd HH:mm:ss'
+$from.Width = 192
+$from.Value = [datetime]::Now.AddMinutes(1)
+$untilLabel = New-Object Windows.Forms.Label
+$untilLabel.Text = '結束'
+$untilLabel.AutoSize = $true
+$untilLabel.Margin = [Windows.Forms.Padding]::new(6, 9, 2, 0)
+$until = New-Object Windows.Forms.DateTimePicker
+$until.Format = 'Custom'
+$until.CustomFormat = $from.CustomFormat
+$until.Width = $from.Width
+$until.Value = [datetime]::Now.AddMinutes(11)
+$toolbar.Controls.AddRange(@($start, $stop, $fromLabel, $from, $untilLabel, $until, $schedule))
 
 $status = New-Object Windows.Forms.Label
 $status.Dock = 'Bottom'
-$status.Height = 58
+$status.Height = 95
 $status.Padding = [Windows.Forms.Padding]::new(10, 6, 10, 0)
-$status.Text = '按「開始」監控本機 TCP 和安全性事件。讀取安全性事件通常需要系統管理員權限及已啟用的稽核。'
+$status.Text = '按「即時開始」，或選擇開始和結束時間後按「啟用排程」。排程期間請保持此程式開啟。'
 
 $grid = New-Object Windows.Forms.DataGridView
 $grid.Dock = 'Fill'
@@ -248,119 +282,257 @@ $tabs.TabPages.AddRange(@($eventTab, $tcpTab))
 $form.Controls.AddRange(@($tabs, $status, $toolbar))
 
 $monitor = @{
-    Running = $false
+    Mode = 'Idle'
     Worker = $null
     Result = $null
-    Cancel = $null
     Rows = @{}
     NextSample = [datetime]::MinValue
     Closing = $false
     StartedAt = [datetime]::MinValue
+    EndsAt = [datetime]::MaxValue
     LastRecordId = 0
+    FinalRead = $false
+    Folder = ''
+    EventWriter = $null
+    TcpWriter = $null
+    SaveError = ''
+    EventError = ''
+    TcpError = ''
 }
 $timer = New-Object Windows.Forms.Timer
 $timer.Interval = 200
 
-$start.Add_Click({
+function Write-CsvLine($writer, [object[]]$values) {
+    $quoted = foreach ($value in $values) {
+        $content = [string]$value
+        if ($content -match '^[\s]*[=+@-]') { $content = "'" + $content }
+        '"' + $content.Replace('"', '""') + '"'
+    }
+    $writer.WriteLine(($quoted -join ','))
+}
+
+function Close-ScheduleFiles {
+    foreach ($name in 'EventWriter', 'TcpWriter') {
+        if ($monitor[$name]) {
+            try {
+                $monitor[$name].Dispose()
+            } catch {
+                $monitor.SaveError = $_.Exception.Message
+            } finally {
+                $monitor[$name] = $null
+            }
+        }
+    }
+}
+
+function Set-MonitorControls([bool]$active) {
+    $start.Enabled = -not $active
+    $schedule.Enabled = -not $active
+    $from.Enabled = -not $active
+    $until.Enabled = -not $active
+    $stop.Enabled = $active
+}
+
+function Reset-Monitor {
     $grid.Rows.Clear()
     $eventGrid.Rows.Clear()
-    $monitor.StartedAt = Get-Date
-    $monitor.LastRecordId = 0
     $monitor.Rows.Clear()
-    $monitor.Running = $true
+    $monitor.LastRecordId = 0
+    $monitor.FinalRead = $false
     $monitor.NextSample = [datetime]::MinValue
-    $start.Enabled = $false
-    $stop.Enabled = $true
-    $status.Text = '監控中，正在讀取 TCP 連線與安全性事件…'
+    $monitor.SaveError = ''
+    $monitor.EventError = ''
+    $monitor.TcpError = ''
+    Set-MonitorControls $true
     $timer.Start()
+}
+
+function Finish-Monitor([string]$message) {
+    $timer.Stop()
+    $monitor.Mode = 'Idle'
+    Close-ScheduleFiles
+    Set-MonitorControls $false
+    $message += " · 安全性事件 $($eventGrid.RowCount) 筆 · TCP $($grid.RowCount) 組"
+    if ($monitor.Folder) { $message += "`nCSV 資料夾：$($monitor.Folder)" }
+    if ($monitor.SaveError) { $message += "`nCSV 寫入失敗，檔案可能不完整：$($monitor.SaveError)" }
+    if ($monitor.EventError) { $message += "`n安全性事件讀取失敗，紀錄可能不完整：$($monitor.EventError)" }
+    if ($monitor.TcpError) { $message += "`n部分 TCP 快照可能遺漏：$($monitor.TcpError)" }
+    $status.Text = $message
+    if ($monitor.Closing) { $form.Close() }
+}
+
+$start.Add_Click({
+    Reset-Monitor
+    $monitor.StartedAt = Get-Date
+    $monitor.EndsAt = [datetime]::MaxValue
+    $monitor.Folder = ''
+    $monitor.Mode = 'Live'
+    $status.Text = '即時監控中…'
 })
 
-$stopMonitoring = {
-    $monitor.Running = $false
-    $stop.Enabled = $false
-    if ($monitor.Worker -and -not $monitor.Result.IsCompleted) {
-        $monitor.Cancel = $monitor.Worker.BeginStop($null, $null)
+$schedule.Add_Click({
+    $startAt = $from.Value.AddTicks(-($from.Value.Ticks % [TimeSpan]::TicksPerSecond))
+    $endAt = $until.Value.AddTicks(-($until.Value.Ticks % [TimeSpan]::TicksPerSecond))
+    if ($endAt -le $startAt -or $startAt -le [datetime]::Now) {
+        $status.Text = '請選擇未來的開始時間，且結束時間須晚於開始時間。'
+        return
     }
-    $status.Text = '正在停止監控…'
+    $picker = New-Object Windows.Forms.FolderBrowserDialog
+    $picker.Description = '選擇排程 CSV 的存放位置'
+    try {
+        if ($picker.ShowDialog($form) -ne [Windows.Forms.DialogResult]::OK) { return }
+        $parentFolder = $picker.SelectedPath
+    } finally {
+        $picker.Dispose()
+    }
+
+    if ($startAt -le [datetime]::Now) {
+        $status.Text = '選擇資料夾期間已到開始時間，請重新設定未來的時間。'
+        return
+    }
+    $monitor.SaveError = ''
+    try {
+        $suffix = [guid]::NewGuid().ToString('N').Substring(0, 8)
+        $folderName = 'connection-monitor-{0:yyyyMMdd-HHmmss}-{1}' -f $startAt, $suffix
+        $monitor.Folder = Join-Path $parentFolder $folderName
+        $null = [IO.Directory]::CreateDirectory($monitor.Folder)
+        $encoding = [Text.UTF8Encoding]::new($true)
+        $monitor.EventWriter = [IO.StreamWriter]::new((Join-Path $monitor.Folder 'security-events.csv'), $false, $encoding)
+        $monitor.TcpWriter = [IO.StreamWriter]::new((Join-Path $monitor.Folder 'tcp-snapshots.csv'), $false, $encoding)
+        $monitor.EventWriter.AutoFlush = $true
+        $monitor.TcpWriter.AutoFlush = $true
+        Write-CsvLine $monitor.EventWriter @($eventColumns.Keys)
+        Write-CsvLine $monitor.TcpWriter @($columns.Keys)
+    } catch {
+        Close-ScheduleFiles
+        $status.Text = "無法建立 CSV：$($_.Exception.Message)"
+        return
+    }
+
+    Reset-Monitor
+    $monitor.StartedAt = $startAt
+    $monitor.EndsAt = $endAt
+    $monitor.Mode = 'Scheduled'
+    $status.Text = '等待排程開始 · {0:yyyy/MM/dd HH:mm:ss} 至 {1:yyyy/MM/dd HH:mm:ss}' -f $monitor.StartedAt, $monitor.EndsAt
+})
+
+function Request-MonitorStop {
+    if ($monitor.Mode -eq 'Scheduled' -and [datetime]::Now -ge $monitor.StartedAt) {
+        if ([datetime]::Now -lt $monitor.EndsAt) { $monitor.EndsAt = [datetime]::Now }
+        $monitor.Mode = 'StoppingSchedule'
+        $monitor.NextSample = [datetime]::MinValue
+        $status.Text = '正在讀取截至中斷時間的安全性事件…'
+    } elseif ($monitor.Mode -ne 'StoppingSchedule') {
+        $monitor.Mode = 'Stopping'
+        $status.Text = '正在停止監控…'
+    }
+    $stop.Enabled = $false
 }
-$stop.Add_Click($stopMonitoring)
+$stop.Add_Click({ Request-MonitorStop })
 
 $timer.Add_Tick({
     if ($monitor.Worker) {
         if (-not $monitor.Result.IsCompleted) { return }
-        if ($monitor.Cancel -and -not $monitor.Cancel.IsCompleted) { return }
+        $moreEvents = $false
         try {
-            if ($monitor.Cancel) { $monitor.Worker.EndStop($monitor.Cancel) }
-            if ($monitor.Running) {
-                $sampleResult = $monitor.Worker.EndInvoke($monitor.Result)[0]
-                foreach ($eventRow in $sampleResult.Events) {
-                    $eventGrid.Rows.Add([object[]]$eventRow) | Out-Null
+            $batch = $monitor.Worker.EndInvoke($monitor.Result)[0]
+            $monitor.EventError = $batch.EventError
+            if ($batch.TcpError) { $monitor.TcpError = $batch.TcpError }
+            $monitor.LastRecordId = $batch.LastRecordId
+            $moreEvents = $batch.MoreEvents
+
+            foreach ($eventRow in $batch.Events) {
+                if ($eventRow[0] -ge $monitor.EndsAt) { continue }
+                $eventRow[0] = $eventRow[0].ToString('yyyy-MM-dd HH:mm:ss.fff')
+                $eventGrid.Rows.Add([object[]]$eventRow) | Out-Null
+                if ($monitor.EventWriter -and -not $monitor.SaveError) {
+                    try { Write-CsvLine $monitor.EventWriter $eventRow }
+                    catch { $monitor.SaveError = $_.Exception.Message }
                 }
-                $monitor.LastRecordId = $sampleResult.LastRecordId
-                foreach ($record in $sampleResult.Tcp) {
-                    $values = @(
-                        $record.SeenAt.ToString('MM/dd HH:mm:ss'), $record.Direction,
-                        $record.Remote, $record.RemotePort, $record.Local, $record.LocalPort,
-                        $record.Name, $record.Owner, $record.State
-                    )
-                    if ($monitor.Rows.ContainsKey($record.Key)) {
-                        $monitor.Rows[$record.Key].SetValues($values) | Out-Null
-                    } else {
-                        $index = $grid.Rows.Add($values)
-                        $monitor.Rows[$record.Key] = $grid.Rows[$index]
-                    }
-                }
-                $message = "監控中 · 安全性事件 $($eventGrid.RowCount) 筆 · TCP $($grid.RowCount) 筆"
-                if ($sampleResult.EventError) {
-                    $message += "`n安全性事件讀取失敗：$($sampleResult.EventError)"
-                } elseif ($eventGrid.RowCount -eq 0) {
-                    $message += "`n尚未收到 5156／5157，請確認已啟用「篩選平台連線」稽核。"
-                }
-                if ($sampleResult.TcpError) {
-                    $message += "`nTCP 讀取失敗：$($sampleResult.TcpError)"
-                }
-                $status.Text = $message
             }
+            foreach ($record in $batch.Tcp) {
+                if ($record.SeenAt -ge $monitor.EndsAt) { continue }
+                $values = @(
+                    $record.SeenAt.ToString('yyyy-MM-dd HH:mm:ss.fff'), $record.Direction,
+                    $record.Remote, $record.RemotePort, $record.Local, $record.LocalPort,
+                    $record.Name, $record.Owner, $record.State
+                )
+                if ($monitor.Rows.ContainsKey($record.Key)) {
+                    $monitor.Rows[$record.Key].SetValues($values) | Out-Null
+                } else {
+                    $index = $grid.Rows.Add($values)
+                    $monitor.Rows[$record.Key] = $grid.Rows[$index]
+                }
+                if ($monitor.TcpWriter -and -not $monitor.SaveError) {
+                    try { Write-CsvLine $monitor.TcpWriter $values }
+                    catch { $monitor.SaveError = $_.Exception.Message }
+                }
+            }
+            $message = "監控中 · 安全性事件 $($eventGrid.RowCount) 筆 · TCP $($grid.RowCount) 組"
+            if ($monitor.Folder) { $message += "`nCSV 資料夾：$($monitor.Folder)" }
+            if ($monitor.EventError) {
+                $message += "`n讀取安全性事件失敗：$($monitor.EventError)"
+            } elseif ($eventGrid.RowCount -eq 0) {
+                $message += "`n尚未收到 5156／5157，可確認 Windows 已啟用篩選平台連線稽核。"
+            }
+            if ($monitor.SaveError) { $message += "`nCSV 寫入失敗：$($monitor.SaveError)" }
+            $status.Text = $message
         } catch {
-            if ($monitor.Running) { $status.Text = "讀取失敗，將重試。$($_.Exception.Message)" }
+            $monitor.EventError = $_.Exception.Message
         } finally {
             $monitor.Worker.Dispose()
             $monitor.Worker = $null
             $monitor.Result = $null
-            $monitor.Cancel = $null
+        }
+        if ($monitor.FinalRead -and -not $moreEvents) {
+            if ($monitor.Mode -eq 'StoppingSchedule') { Finish-Monitor '排程已中斷' }
+            else { Finish-Monitor '排程已結束' }
+            return
         }
         $monitor.NextSample = [datetime]::Now.AddSeconds(2)
+        if ($moreEvents -or [datetime]::Now -ge $monitor.EndsAt) {
+            $monitor.NextSample = [datetime]::MinValue
+        }
     }
 
-    if (-not $monitor.Running) {
-        $timer.Stop()
-        $start.Enabled = $true
-        $status.Text = "已中斷 · 保留 $($eventGrid.RowCount) 筆安全性事件及 $($grid.RowCount) 筆 TCP 紀錄 · 再按「開始」會清空本次紀錄"
-        if ($monitor.Closing) { $form.Close() }
+    if ($monitor.Mode -eq 'Stopping') {
+        Finish-Monitor '監控已中斷'
         return
     }
 
-    if ([datetime]::Now -lt $monitor.NextSample) { return }
+    $now = [datetime]::Now
+    if ($now -lt $monitor.StartedAt -or $now -lt $monitor.NextSample) { return }
+    $monitor.FinalRead = $now -ge $monitor.EndsAt
+    if ($monitor.FinalRead) {
+        $stop.Enabled = $false
+        $status.Text = '正在補讀期間內剩餘的安全性事件…'
+    }
     try {
         $monitor.Worker = [PowerShell]::Create()
         $null = $monitor.Worker.AddScript($sample.ToString()).AddArgument(
-            $sampleTcp.ToString()).AddArgument($monitor.StartedAt).AddArgument($monitor.LastRecordId)
+            $sampleTcp.ToString()).AddArgument($monitor.StartedAt).AddArgument(
+            $monitor.LastRecordId).AddArgument($monitor.EndsAt).AddArgument($monitor.FinalRead)
         $monitor.Result = $monitor.Worker.BeginInvoke()
     } catch {
         if ($monitor.Worker) { $monitor.Worker.Dispose() }
         $monitor.Worker = $null
         $monitor.Result = $null
-        $monitor.NextSample = [datetime]::Now.AddSeconds(2)
-        $status.Text = "無法開始讀取，將重試。$($_.Exception.Message)"
+        $monitor.EventError = $_.Exception.Message
+        if ($monitor.FinalRead) {
+            Finish-Monitor '排程已停止，無法補讀剩餘事件'
+        } else {
+            $monitor.NextSample = [datetime]::Now.AddSeconds(2)
+            $status.Text = "無法開始讀取，將重試。$($monitor.EventError)"
+        }
     }
 })
 
 $form.Add_FormClosing({
     param($sender, $eventArgs)
-    if ($monitor.Worker) {
+    if ($monitor.Mode -ne 'Idle') {
         $eventArgs.Cancel = $true
-        if ($monitor.Running) { & $stopMonitoring }
         $monitor.Closing = $true
+        if (-not $monitor.FinalRead) { Request-MonitorStop }
     }
 })
 
